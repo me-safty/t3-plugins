@@ -249,6 +249,49 @@ test("rolls back automatically when Keep is not called within timeout", () => {
   }
 });
 
+test("rolls back immediately when state.json receives undo-requested", async () => {
+  const fx = makeFixture();
+  try {
+    const buildCmd =
+      'echo "<html>v1-stable</html>" > "$T3F_OUT_DIR/index.html"';
+    fx.makeAddOn("bar", { "apps/web/src/bar.ts": "export const bar = 1;\n" }, ["footer"]);
+    runCli(["set-t3-repo", fx.t3Repo], fx);
+    runCli(["add", "bar"], fx);
+    runCli(["apply", "--tag", "v1.0.0", "--typecheck-cmd", "skip", "--build-cmd", buildCmd], fx);
+    runCli(["keep"], fx);
+
+    const { swapBuild, waitForKeepOrRollback } = await import("../cli/swap.mjs");
+    const v2Dir = path.join(fx.root, "v2");
+    writeFiles(v2Dir, { "index.html": "<html>v2-bad</html>" });
+    swapBuild({
+      homeDir: fx.homeDir,
+      buildDir: v2Dir,
+      buildId: "v2",
+      addOns: [{ name: "bar", commit: "abc" }],
+      t3Tag: "v1.0.0",
+      keepTimeoutMs: 10_000,
+    });
+
+    const statePath = path.join(fx.homeDir, "state.json");
+    const started = Date.now();
+    setTimeout(() => {
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      fs.writeFileSync(statePath, JSON.stringify({ ...state, status: "undo-requested" }));
+    }, 150);
+
+    const result = await waitForKeepOrRollback({ homeDir: fx.homeDir, timeoutMs: 5_000, pollMs: 50 });
+    assert.equal(result.status, "rolled-back");
+    assert.equal(result.state.rollbackReason, "user-go-back");
+    assert.ok(Date.now() - started < 2_000, "should roll back immediately without waiting for timeout");
+    assert.equal(
+      fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
+      "<html>v1-stable</html>\n",
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test("safety rejects files outside apps/web/src and warns on withdrawn add-ons", () => {
   const fx = makeFixture();
   try {

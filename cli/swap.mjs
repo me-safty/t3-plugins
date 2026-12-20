@@ -148,12 +148,20 @@ export async function waitForKeepOrRollback({ homeDir, timeoutMs = 30_000, pollM
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const state = loadState(homeDir);
+    if (state.status === "undo-requested") {
+      const rolled = undoBuild({ homeDir, reason: "user-go-back" });
+      return { ok: rolled.ok, status: "rolled-back", state: rolled.state, error: rolled.error };
+    }
     if (state.status !== "pending-keep") {
       return { ok: true, status: state.status, state };
     }
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   const latest = loadState(homeDir);
+  if (latest.status === "undo-requested") {
+    const rolled = undoBuild({ homeDir, reason: "user-go-back" });
+    return { ok: rolled.ok, status: "rolled-back", state: rolled.state, error: rolled.error };
+  }
   if (latest.status !== "pending-keep") {
     return { ok: true, status: latest.status, state: latest };
   }
