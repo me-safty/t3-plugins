@@ -140,6 +140,7 @@ export function buildCombinedFrontend({
   homeDir,
   t3Repo,
   targetTag,
+  baseLayer = null,
   addOns,
   answers,
   registryDir,
@@ -150,6 +151,7 @@ export function buildCombinedFrontend({
   const paths = getPaths(homeDir);
   const buildId = `${targetTag}-${Date.now()}`;
   const outDir = path.join(paths.buildsDir, buildId);
+  const withBase = (subset) => (baseLayer ? [baseLayer, ...subset] : subset);
 
   const attempt = (subset, { cleanupOutDir = false } = {}) => {
     const { wrapperDir, worktreeDir } = createTempWorktree(t3Repo, targetTag);
@@ -157,7 +159,7 @@ export function buildCombinedFrontend({
       const merge = applyAddOnsToWorktree({
         worktreeDir,
         targetTag,
-        addOns: subset,
+        addOns: withBase(subset),
         answers,
         homeDir,
         registryDir,
@@ -183,7 +185,8 @@ export function buildCombinedFrontend({
         buildId,
         outDir: attemptOutDir,
         warnings: merge.warnings,
-        applied: merge.applied,
+        baseLayer: baseLayer ? { name: baseLayer.name, commit: baseLayer.commit } : null,
+        applied: baseLayer ? merge.applied.filter((item) => item.name !== baseLayer.name) : merge.applied,
         skipped: merge.skipped,
         autoResolved: merge.autoResolved,
       };

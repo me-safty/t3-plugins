@@ -4,6 +4,21 @@ import path from "node:path";
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 export const REGISTRY_DIR = path.join(REPO_ROOT, "registry");
+export const BASE_LAYER_NAME = "addons-manager";
+
+export function loadBaseLayer(registryDir = REGISTRY_DIR) {
+  const entry = loadRegistryEntry(BASE_LAYER_NAME, registryDir);
+  if (!entry) return null;
+  return {
+    name: entry.name,
+    repo: entry.repo,
+    commit: entry.commit,
+    baseTag: entry.baseTag,
+    places: entry.places ?? [],
+    enabled: true,
+    allowUnapproved: false,
+  };
+}
 
 export function getHomeDir(override) {
   return override || process.env.T3_FRONTENDS_HOME || path.join(os.homedir(), ".t3-frontends");

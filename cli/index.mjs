@@ -5,9 +5,11 @@ import path from "node:path";
 import { buildCombinedFrontend, detectInstalledT3Version } from "./build.mjs";
 import { inspectAddOnSafety } from "./merge.mjs";
 import {
+  BASE_LAYER_NAME,
   ensureHome,
   getHomeDir,
   getPaths,
+  loadBaseLayer,
   loadRegistryEntry,
   loadSetup,
   loadState,
@@ -101,6 +103,9 @@ async function main() {
   if (command === "add") {
     const name = rest[0];
     if (!name) throw new Error("Usage: t3-frontends add <name>");
+    if (name === BASE_LAYER_NAME) {
+      throw new Error(`${BASE_LAYER_NAME} is built in and always included automatically.`);
+    }
     const reg = loadRegistryEntry(name, registryDir);
     const repo = typeof flags.repo === "string" ? flags.repo : reg?.repo;
     const commit = typeof flags.commit === "string" ? flags.commit : reg?.commit;
@@ -143,6 +148,9 @@ async function main() {
   if (command === "remove") {
     const name = rest[0];
     if (!name) throw new Error("Usage: t3-frontends remove <name>");
+    if (name === BASE_LAYER_NAME) {
+      throw new Error(`${BASE_LAYER_NAME} is built in and cannot be removed.`);
+    }
     setup.addOns = setup.addOns.filter((item) => item.name !== name);
     saveSetup(homeDir, setup);
     output({ ok: true, removed: name }, asJson);
@@ -152,6 +160,9 @@ async function main() {
   if (command === "on" || command === "off") {
     const name = rest[0];
     if (!name) throw new Error(`Usage: t3-frontends ${command} <name>`);
+    if (name === BASE_LAYER_NAME) {
+      throw new Error(`${BASE_LAYER_NAME} is built in and cannot be turned off.`);
+    }
     const target = setup.addOns.find((item) => item.name === name);
     if (!target) throw new Error(`Add-on "${name}" is not in setup.json`);
     target.enabled = command === "on";
@@ -178,9 +189,14 @@ async function main() {
   }
 
   if (command === "check") {
-    const names = rest.length > 0 ? rest : setup.addOns.map((a) => a.name);
+    const baseLayer = loadBaseLayer(registryDir);
+    const allEntries = [
+      ...(baseLayer ? [baseLayer] : []),
+      ...setup.addOns.filter((a) => a.name !== BASE_LAYER_NAME),
+    ];
+    const names = rest.length > 0 ? rest : allEntries.map((a) => a.name);
     const results = names.map((name) => {
-      const addOn = setup.addOns.find((a) => a.name === name);
+      const addOn = allEntries.find((a) => a.name === name);
       if (!addOn) return { name, ok: false, error: "not installed" };
       const res = inspectAddOnSafety({ addOn, homeDir, registryDir });
       return { name, ok: res.ok, kind: res.kind ?? null, error: res.error ?? null, warnings: res.warnings };
@@ -244,11 +260,13 @@ async function main() {
     if (!t3Repo) {
       throw new Error("T3 Code source repo not configured. Run `t3-frontends set-t3-repo <path>` or pass --t3-repo.");
     }
-    const enabled = setup.addOns.filter((item) => item.enabled);
+    const baseLayer = loadBaseLayer(registryDir);
+    const enabled = setup.addOns.filter((item) => item.enabled && item.name !== BASE_LAYER_NAME);
     const result = buildCombinedFrontend({
       homeDir,
       t3Repo,
       targetTag,
+      baseLayer,
       addOns: enabled,
       answers: setup.answers,
       registryDir,
@@ -271,6 +289,7 @@ async function main() {
       homeDir,
       buildDir: result.outDir,
       buildId: result.buildId,
+      baseLayer: result.baseLayer,
       addOns: result.applied,
       t3Tag: targetTag,
       keepTimeoutMs,

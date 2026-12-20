@@ -531,3 +531,39 @@ test("isolates failing add-on on build-failure without touching current/", () =>
     fx.cleanup();
   }
 });
+
+test("always includes addons-manager base layer and refuses toggling or removing it", () => {
+  const fx = makeFixture();
+  try {
+    const buildCmd =
+      'echo "<html>base=$(test -f apps/web/src/manager.ts && echo yes || echo no) bar=$(test -f apps/web/src/bar.ts && echo yes || echo no)</html>" > "$T3F_OUT_DIR/index.html"';
+    const mgr = fx.makeAddOn("addons-manager", { "apps/web/src/manager.ts": "export const m = 1;\n" }, [
+      "settings-addons",
+    ]);
+    fx.makeAddOn("bar", { "apps/web/src/bar.ts": "export const bar = 1;\n" }, ["footer"]);
+    runCli(["set-t3-repo", fx.t3Repo], fx);
+    runCli(["add", "bar"], fx);
+
+    assert.equal(runCli(["add", "addons-manager"], fx).status, 1);
+    assert.equal(runCli(["off", "addons-manager"], fx).status, 1);
+    assert.equal(runCli(["remove", "addons-manager"], fx).status, 1);
+
+    const applied = runCli(
+      ["apply", "--tag", "v1.0.0", "--typecheck-cmd", "skip", "--build-cmd", buildCmd],
+      fx,
+    );
+    assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+    assert.deepEqual(
+      applied.json.state.addOns.map((entry) => entry.name),
+      ["bar"],
+    );
+    assert.equal(applied.json.state.baseLayer.name, "addons-manager");
+    assert.equal(applied.json.state.baseLayer.commit, mgr.commit);
+    assert.match(
+      fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
+      /base=yes bar=yes/,
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
