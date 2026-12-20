@@ -75,6 +75,7 @@ function printHelp() {
 Commands:
   init [--tag <tag>] [--registry-repo <owner/repo>] [--t3-repo <path>] [--releases-dir <dir>] [--json]
   sync-registry [--registry-repo <owner/repo>] [--json]
+  update [<name>] [--no-sync] [--json]
   add <name> [--repo <url|path> --commit <sha> --base-tag <tag> --places <a,b> --allow-unapproved] [--off]
   remove <name>
   on <name>
@@ -245,6 +246,98 @@ async function main() {
     const res = await syncRegistryFromGitHub({ registryRepo, registryDir: targetDir });
     output({ ...res, registryRepo, registryDir: targetDir }, asJson);
     if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "update") {
+    const targetDir =
+      typeof flags.registry === "string"
+        ? flags.registry
+        : fs.existsSync(paths.appRegistryDir)
+          ? paths.appRegistryDir
+          : REGISTRY_DIR;
+    if (!flags["no-sync"] && typeof flags.registry !== "string") {
+      await syncRegistryFromGitHub({ registryRepo, registryDir: targetDir }).catch(() => null);
+    }
+
+    const filterName = rest[0] ?? null;
+    if (filterName && filterName !== BASE_LAYER_NAME) {
+      const exists = setup.addOns.some((item) => item.name === filterName);
+      if (!exists) throw new Error(`Plugin "${filterName}" is not installed in setup.json`);
+    }
+
+    const updated = [];
+    const unchanged = [];
+    const warnings = [];
+    const nextAddOns = [];
+
+    for (const entry of setup.addOns) {
+      if (filterName && entry.name !== filterName) {
+        nextAddOns.push(entry);
+        continue;
+      }
+      const reg = loadRegistryEntry(entry.name, targetDir);
+      if (!reg) {
+        unchanged.push({ name: entry.name, reason: "not-in-registry" });
+        nextAddOns.push(entry);
+        continue;
+      }
+      const regPlaces = Array.isArray(reg.places) ? reg.places : [];
+      const changed =
+        reg.commit !== entry.commit ||
+        reg.baseTag !== entry.baseTag ||
+        reg.repo !== entry.repo ||
+        regPlaces.join(",") !== (entry.places ?? []).join(",");
+      if (!changed) {
+        unchanged.push({ name: entry.name, commit: entry.commit });
+        nextAddOns.push(entry);
+        continue;
+      }
+      const candidate = {
+        ...entry,
+        repo: reg.repo,
+        commit: reg.commit,
+        baseTag: reg.baseTag,
+        places: regPlaces,
+        allowUnapproved: false,
+      };
+      const safety = inspectAddOnSafety({
+        addOn: candidate,
+        homeDir,
+        registryDir: targetDir,
+        allowMissingCommit: Boolean(flags["skip-fetch"]),
+      });
+      if (!safety.ok) {
+        output(safety, asJson);
+        process.exitCode = 1;
+        return;
+      }
+      warnings.push(...safety.warnings);
+      updated.push({
+        name: entry.name,
+        fromCommit: entry.commit,
+        toCommit: candidate.commit,
+      });
+      nextAddOns.push(candidate);
+    }
+
+    if (updated.length > 0) {
+      setup.addOns = nextAddOns;
+      saveSetup(homeDir, setup);
+    }
+
+    const state = loadState(homeDir);
+    const latestBase = loadBaseLayer(targetDir);
+    const baseLayerUpdate =
+      latestBase && state.baseLayer && latestBase.commit !== state.baseLayer.commit
+        ? {
+            name: latestBase.name,
+            fromCommit: state.baseLayer.commit,
+            toCommit: latestBase.commit,
+          }
+        : null;
+
+    output({ ok: true, updated, unchanged, baseLayerUpdate, warnings }, asJson);
     return;
   }
 

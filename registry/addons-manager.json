@@ -4,7 +4,7 @@
   "description": "Manage, toggle, reorder, and apply T3 Code plugins inside Settings, with a live Keep / Go back countdown banner.",
   "author": "me-safty",
   "repo": "https://github.com/me-safty/t3code.git",
-  "commit": "79290c6b314992af0d1b871ca6ce75e488ef94c4",
+  "commit": "47eec7c7a5e1bd91212d4aeb068bac586b098067",
   "baseTag": "v0.1.18-nightly.20261219.6465",
   "places": [
     "settings-addons"

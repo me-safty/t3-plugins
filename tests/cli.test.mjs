@@ -679,3 +679,44 @@ test("init and apply fast-path install pre-built release bundles without t3Repo"
     fx.cleanup();
   }
 });
+
+test("update bumps outdated registry plugin while preserving enabled state", () => {
+  const fx = makeFixture();
+  try {
+    const bar = fx.makeAddOn("bar", { "apps/web/src/b.ts": "export const b = 1;\n" }, ["footer"]);
+    assert.equal(runCli(["add", "bar"], fx).status, 0);
+    assert.equal(runCli(["off", "bar"], fx).status, 0);
+
+    // No-op when already at latest registry commit.
+    const noop = runCli(["update"], fx);
+    assert.equal(noop.status, 0);
+    assert.equal(noop.json.updated.length, 0);
+
+    // Advance bar to a new commit in the registry.
+    writeFiles(bar.repo, { "apps/web/src/b.ts": "export const b = 2;\n" });
+    const nextCommit = commitAll(bar.repo, "feat: bar v2");
+    writeFiles(fx.registryDir, {
+      "bar.json": JSON.stringify({
+        name: "bar",
+        author: "tester",
+        repo: bar.repo,
+        commit: nextCommit,
+        baseTag: "v1.0.0",
+        places: ["footer"],
+        screenshots: [],
+      }),
+    });
+
+    const updated = runCli(["update", "bar"], fx);
+    assert.equal(updated.status, 0, updated.stdout + updated.stderr);
+    assert.equal(updated.json.updated.length, 1);
+    assert.equal(updated.json.updated[0].fromCommit, bar.commit);
+    assert.equal(updated.json.updated[0].toCommit, nextCommit);
+
+    const status = runCli(["status"], fx);
+    assert.equal(status.json.addOns[0].commit, nextCommit);
+    assert.equal(status.json.addOns[0].enabled, false);
+  } finally {
+    fx.cleanup();
+  }
+});

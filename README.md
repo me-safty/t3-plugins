@@ -26,6 +26,7 @@ npx --yes github:me-safty/t3-plugins init
 ```sh
 node ~/.t3-plugins/app/cli/index.mjs status --json
 node ~/.t3-plugins/app/cli/index.mjs add thread-bar
+node ~/.t3-plugins/app/cli/index.mjs update
 node ~/.t3-plugins/app/cli/index.mjs apply --wait --json
 node ~/.t3-plugins/app/cli/index.mjs off thread-bar
 node ~/.t3-plugins/app/cli/index.mjs undo

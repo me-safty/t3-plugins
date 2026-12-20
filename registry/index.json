@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "baseLayer": {
+    "name": "addons-manager",
+    "commit": "47eec7c7a5e1bd91212d4aeb068bac586b098067",
+    "baseTag": "v0.1.18-nightly.20261219.6465"
+  },
   "plugins": [
     {
       "name": "thread-bar",
