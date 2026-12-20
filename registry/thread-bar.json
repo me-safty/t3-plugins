@@ -1,0 +1,11 @@
+{
+  "name": "thread-bar",
+  "displayName": "Thread bar",
+  "description": "Moves thread details into a 28px strip under the thread and starts the right details box closed.",
+  "author": "me-safty",
+  "repo": "/Users/safty/code/t3code-custom",
+  "commit": "2a92bcec7e257fe739b4fcb1c768ca0566bf26ee",
+  "baseTag": "v0.1.18-nightly.20261219.6465",
+  "places": ["thread-footer", "thread-details-panel"],
+  "screenshots": []
+}
