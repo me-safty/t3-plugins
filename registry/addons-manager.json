@@ -4,7 +4,7 @@
   "description": "Manage, toggle, reorder, and apply add-ons inside Settings, with a live Keep / Go back countdown banner.",
   "author": "me-safty",
   "repo": "/Users/safty/code/t3code-custom",
-  "commit": "d2485d4ee2744f2053fe74bb58351c90725732de",
+  "commit": "4fb14cbb5dc715d33a2ea1d78ea80dfd7781d880",
   "baseTag": "v0.1.18-nightly.20261219.6465",
   "places": ["settings-addons"],
   "screenshots": []
