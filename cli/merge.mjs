@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,15 +26,32 @@ export function ensureAddOnRepo(addOn, homeDir) {
     return local;
   }
   const paths = getPaths(homeDir);
-  const repoDir = path.join(paths.cacheDir, `${addOn.name}.git`);
-  if (!fs.existsSync(repoDir)) {
-    runGit(["clone", "--bare", "--filter=blob:none", addOn.repo, repoDir]);
-  }
-  if (!revParse(repoDir, addOn.commit)) {
-    runGit(["fetch", "--depth=1", "origin", addOn.commit], { cwd: repoDir });
+  const repoKey = crypto.createHash("sha256").update(addOn.repo).digest("hex").slice(0, 12);
+  const repoDir = path.join(paths.cacheDir, `repo-${repoKey}.git`);
+  if (!fs.existsSync(path.join(repoDir, "HEAD"))) {
+    fs.mkdirSync(repoDir, { recursive: true });
+    runGit(["init", "--bare"], { cwd: repoDir });
+    runGit(["remote", "add", "origin", addOn.repo], { cwd: repoDir });
+    runGit(["config", "remote.origin.promisor", "true"], { cwd: repoDir });
+    runGit(["config", "remote.origin.partialclonefilter", "blob:none"], { cwd: repoDir });
   }
   if (!revParse(repoDir, addOn.baseTag)) {
-    runGit(["fetch", "--depth=1", "origin", `tag`, addOn.baseTag], { cwd: repoDir });
+    runGit(
+      [
+        "fetch",
+        "--no-tags",
+        "--filter=blob:none",
+        "--depth=1",
+        "origin",
+        `refs/tags/${addOn.baseTag}:refs/tags/${addOn.baseTag}`,
+      ],
+      { cwd: repoDir },
+    );
+  }
+  if (!revParse(repoDir, addOn.commit)) {
+    runGit(["fetch", "--no-tags", "--filter=blob:none", "--depth=1", "origin", addOn.commit], {
+      cwd: repoDir,
+    });
   }
   return repoDir;
 }
