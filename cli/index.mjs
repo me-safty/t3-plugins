@@ -11,6 +11,7 @@ import { inspectAddOnSafety } from "./merge.mjs";
 import {
   fetchLatestReleaseTag,
   packBundle,
+  selfUpdateAppDir,
   syncRegistryFromGitHub,
   tryDownloadReleaseBundle,
 } from "./releases.mjs";
@@ -74,6 +75,7 @@ function printHelp() {
 
 Commands:
   init [--tag <tag>] [--registry-repo <owner/repo>] [--t3-repo <path>] [--releases-dir <dir>] [--json]
+  self-update [--registry-repo <owner/repo>] [--json]
   sync-registry [--registry-repo <owner/repo>] [--json]
   update [<name>] [--no-sync] [--json]
   add <name> [--repo <url|path> --commit <sha> --base-tag <tag> --places <a,b> --allow-unapproved] [--off]
@@ -160,6 +162,7 @@ async function main() {
     }
 
     const baseLayer = loadBaseLayer(activeRegistryDir);
+    const enabled = setup.addOns.filter((item) => item.enabled && item.name !== BASE_LAYER_NAME);
     const releasesDir = typeof flags["releases-dir"] === "string" ? flags["releases-dir"] : null;
     let result = null;
     if (!flags["no-release"]) {
@@ -167,7 +170,7 @@ async function main() {
         homeDir,
         targetTag,
         baseLayer,
-        enabledAddOns: [],
+        enabledAddOns: enabled,
         registryRepo,
         releasesDir,
       });
@@ -184,7 +187,7 @@ async function main() {
         t3Repo,
         targetTag,
         baseLayer,
-        addOns: [],
+        addOns: enabled,
         answers: setup.answers,
         registryDir: activeRegistryDir,
         typecheckCmd: typeof flags["typecheck-cmd"] === "string" ? flags["typecheck-cmd"] : undefined,
@@ -193,7 +196,7 @@ async function main() {
     }
 
     if (!result || !result.ok) {
-      output(result ?? { ok: false, error: `No starter bundle available for ${targetTag}.` }, asJson);
+      output(result ?? { ok: false, error: `No bundle available for ${targetTag}.` }, asJson);
       process.exitCode = 1;
       return;
     }
@@ -203,7 +206,7 @@ async function main() {
       buildDir: result.outDir,
       buildId: result.buildId,
       baseLayer: result.baseLayer,
-      addOns: [],
+      addOns: result.applied ?? enabled,
       t3Tag: targetTag,
     });
     const kept = keepBuild({ homeDir });
@@ -236,6 +239,19 @@ async function main() {
     return;
   }
 
+  if (command === "self-update") {
+    const sourceDir = typeof flags["source-dir"] === "string" ? flags["source-dir"] : null;
+    const res = await selfUpdateAppDir({ registryRepo, homeDir, sourceDir });
+    if (res.ok) {
+      setup.cliPath = res.cliPath;
+      setup.registryRepo = registryRepo;
+      saveSetup(homeDir, setup);
+    }
+    output({ ...res, registryRepo }, asJson);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
   if (command === "sync-registry") {
     const targetDir =
       typeof flags.registry === "string"
@@ -256,8 +272,16 @@ async function main() {
         : fs.existsSync(paths.appRegistryDir)
           ? paths.appRegistryDir
           : REGISTRY_DIR;
+    let cliUpdated = false;
     if (!flags["no-sync"] && typeof flags.registry !== "string") {
-      await syncRegistryFromGitHub({ registryRepo, registryDir: targetDir }).catch(() => null);
+      const selfRes = await selfUpdateAppDir({ registryRepo, homeDir }).catch(() => null);
+      if (selfRes?.ok) {
+        cliUpdated = true;
+        setup.cliPath = selfRes.cliPath;
+        saveSetup(homeDir, setup);
+      } else {
+        await syncRegistryFromGitHub({ registryRepo, registryDir: targetDir }).catch(() => null);
+      }
     }
 
     const filterName = rest[0] ?? null;
@@ -337,7 +361,7 @@ async function main() {
           }
         : null;
 
-    output({ ok: true, updated, unchanged, baseLayerUpdate, warnings }, asJson);
+    output({ ok: true, cliUpdated, updated, unchanged, baseLayerUpdate, warnings }, asJson);
     return;
   }
 

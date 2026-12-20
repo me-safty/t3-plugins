@@ -675,6 +675,17 @@ test("init and apply fast-path install pre-built release bundles without t3Repo"
       fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
       "<html>bar-release</html>",
     );
+
+    // Re-running init keeps already-enabled plugins instead of resetting to starter.
+    const reinit = runCli(
+      ["init", "--tag", "v1.0.0", "--releases-dir", releasesDir, "--no-sync"],
+      fx,
+    );
+    assert.equal(reinit.status, 0, reinit.stdout + reinit.stderr);
+    assert.equal(
+      fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
+      "<html>bar-release</html>",
+    );
   } finally {
     fx.cleanup();
   }

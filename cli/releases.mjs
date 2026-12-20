@@ -210,3 +210,43 @@ export async function syncRegistryFromGitHub({
   }
   return { ok: true, updated };
 }
+
+export async function selfUpdateAppDir({
+  registryRepo = DEFAULT_REGISTRY_REPO,
+  homeDir,
+  sourceDir = null,
+}) {
+  const paths = getPaths(homeDir);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3p-self-"));
+  try {
+    let extractedRoot = sourceDir ? path.resolve(sourceDir) : null;
+    if (!extractedRoot) {
+      const archivePath = path.join(tmpDir, "main.tar.gz");
+      const url = `https://github.com/${registryRepo}/archive/refs/heads/main.tar.gz`;
+      const ok = await downloadFile(url, archivePath).catch(() => false);
+      if (!ok) return { ok: false, error: `Failed to download ${url}` };
+      const unpackDir = path.join(tmpDir, "unpacked");
+      extractTarGz(archivePath, unpackDir);
+      const entries = fs.readdirSync(unpackDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+      extractedRoot = entries[0] ? path.join(unpackDir, entries[0].name) : unpackDir;
+    }
+
+    if (!fs.existsSync(path.join(extractedRoot, "cli", "index.mjs"))) {
+      return { ok: false, error: "Downloaded archive is missing cli/index.mjs" };
+    }
+
+    fs.mkdirSync(paths.appDir, { recursive: true });
+    for (const entry of ["cli", "prompts", "registry", "package.json"]) {
+      const src = path.join(extractedRoot, entry);
+      const dst = path.join(paths.appDir, entry);
+      if (!fs.existsSync(src)) continue;
+      fs.rmSync(dst, { recursive: true, force: true });
+      fs.cpSync(src, dst, { recursive: true });
+    }
+    return { ok: true, appDir: paths.appDir, cliPath: paths.appCliPath };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
