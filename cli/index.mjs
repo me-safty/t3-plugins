@@ -2,13 +2,25 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { buildCombinedFrontend, detectInstalledT3Version } from "./build.mjs";
+import {
+  buildCombinedFrontend,
+  detectInstalledT3Version,
+  ensureLocalT3Repo,
+} from "./build.mjs";
 import { inspectAddOnSafety } from "./merge.mjs";
 import {
+  fetchLatestReleaseTag,
+  packBundle,
+  syncRegistryFromGitHub,
+  tryDownloadReleaseBundle,
+} from "./releases.mjs";
+import {
   BASE_LAYER_NAME,
+  DEFAULT_REGISTRY_REPO,
   ensureHome,
   getHomeDir,
   getPaths,
+  installSelfToAppDir,
   loadBaseLayer,
   loadRegistryEntry,
   loadSetup,
@@ -58,9 +70,11 @@ function output(payload, asJson) {
 }
 
 function printHelp() {
-  process.stdout.write(`t3-frontends — unofficial helper for T3 Code custom frontends
+  process.stdout.write(`t3-plugins — unofficial plugin manager for T3 Code custom frontends
 
 Commands:
+  init [--tag <tag>] [--registry-repo <owner/repo>] [--t3-repo <path>] [--releases-dir <dir>] [--json]
+  sync-registry [--registry-repo <owner/repo>] [--json]
   add <name> [--repo <url|path> --commit <sha> --base-tag <tag> --places <a,b> --allow-unapproved] [--off]
   remove <name>
   on <name>
@@ -69,11 +83,23 @@ Commands:
   set-t3-repo <path>
   check [<name>] [--json]
   resolve --kind <same-place|code-clash|build-failure> --addons <a,b> --answer <answer> [--place <p>] [--file <f>] [--patch <path>] [--note <text>]
-  apply [--tag <tag>] [--t3-repo <path>] [--wait] [--no-timer] [--keep-timeout-ms <ms>] [--dry-run] [--json]
+  apply [--tag <tag>] [--t3-repo <path>] [--no-release] [--releases-dir <dir>] [--wait] [--keep-timeout-ms <ms>] [--dry-run] [--json]
   keep [--json]
   undo [--json]
   status [--json]
+  pack --dist <dir> --out <file.tar.gz>
 `);
+}
+
+async function resolveTargetTag(flags, registryRepo) {
+  if (typeof flags.tag === "string") return flags.tag;
+  const version = detectInstalledT3Version();
+  if (version) return `v${version}`;
+  if (flags["allow-latest-tag"]) {
+    const latest = await fetchLatestReleaseTag(registryRepo);
+    if (latest) return latest;
+  }
+  return null;
 }
 
 async function main() {
@@ -81,19 +107,159 @@ async function main() {
   const [command, ...rest] = positionals;
   const asJson = Boolean(flags.json);
   const homeDir = getHomeDir(typeof flags.home === "string" ? flags.home : undefined);
-  const registryDir = typeof flags.registry === "string" ? flags.registry : REGISTRY_DIR;
+  const paths = ensureHome(homeDir);
+  const registryDir =
+    typeof flags.registry === "string"
+      ? flags.registry
+      : fs.existsSync(paths.appRegistryDir)
+        ? paths.appRegistryDir
+        : REGISTRY_DIR;
 
   if (!command || command === "help" || flags.help) {
     printHelp();
     return;
   }
 
-  ensureHome(homeDir);
   const setup = loadSetup(homeDir);
+  const registryRepo =
+    typeof flags["registry-repo"] === "string"
+      ? flags["registry-repo"]
+      : (setup.registryRepo ?? DEFAULT_REGISTRY_REPO);
+
+  if (command === "init") {
+    const appCliPath = installSelfToAppDir(homeDir);
+    const activeRegistryDir =
+      typeof flags.registry === "string" ? flags.registry : paths.appRegistryDir;
+
+    if (!flags["no-sync"] && !flags["releases-dir"]) {
+      await syncRegistryFromGitHub({ registryRepo, registryDir: activeRegistryDir }).catch(
+        () => null,
+      );
+    }
+
+    setup.cliPath = appCliPath;
+    setup.registryRepo = registryRepo;
+    if (typeof flags["t3-repo"] === "string") {
+      setup.t3Repo = path.resolve(flags["t3-repo"]);
+    }
+    saveSetup(homeDir, setup);
+
+    const detected = detectInstalledT3Version();
+    const targetTag =
+      typeof flags.tag === "string"
+        ? flags.tag
+        : detected
+          ? `v${detected}`
+          : await fetchLatestReleaseTag(registryRepo);
+
+    if (!targetTag) {
+      throw new Error(
+        "Could not detect installed T3 Code version or latest release tag. Pass --tag v<version>.",
+      );
+    }
+
+    const baseLayer = loadBaseLayer(activeRegistryDir);
+    const releasesDir = typeof flags["releases-dir"] === "string" ? flags["releases-dir"] : null;
+    let result = null;
+    if (!flags["no-release"]) {
+      result = await tryDownloadReleaseBundle({
+        homeDir,
+        targetTag,
+        baseLayer,
+        enabledAddOns: [],
+        registryRepo,
+        releasesDir,
+      });
+    }
+
+    if (!result && !flags["no-build"]) {
+      const t3Repo = ensureLocalT3Repo({
+        homeDir,
+        targetTag,
+        configuredRepo: setup.t3Repo,
+      });
+      result = buildCombinedFrontend({
+        homeDir,
+        t3Repo,
+        targetTag,
+        baseLayer,
+        addOns: [],
+        answers: setup.answers,
+        registryDir: activeRegistryDir,
+        typecheckCmd: typeof flags["typecheck-cmd"] === "string" ? flags["typecheck-cmd"] : undefined,
+        buildCmd: typeof flags["build-cmd"] === "string" ? flags["build-cmd"] : undefined,
+      });
+    }
+
+    if (!result || !result.ok) {
+      output(result ?? { ok: false, error: `No starter bundle available for ${targetTag}.` }, asJson);
+      process.exitCode = 1;
+      return;
+    }
+
+    swapBuild({
+      homeDir,
+      buildDir: result.outDir,
+      buildId: result.buildId,
+      baseLayer: result.baseLayer,
+      addOns: [],
+      t3Tag: targetTag,
+    });
+    const kept = keepBuild({ homeDir });
+
+    if (asJson) {
+      output(
+        {
+          ok: true,
+          source: result.source,
+          t3Tag: targetTag,
+          currentDir: paths.currentDir,
+          cliPath: appCliPath,
+          state: kept.state,
+        },
+        true,
+      );
+    } else {
+      process.stdout.write(
+        [
+          `t3-plugins starter installed (${result.source}, ${targetTag}).`,
+          "",
+          "Next step (one time):",
+          `  In T3 Code, open View -> Use Custom Frontend... and select:`,
+          `  ${paths.currentDir}`,
+          "",
+          "Then open Settings -> Add-ons to browse and install plugins like Thread bar.",
+        ].join("\n") + "\n",
+      );
+    }
+    return;
+  }
+
+  if (command === "sync-registry") {
+    const targetDir =
+      typeof flags.registry === "string"
+        ? flags.registry
+        : fs.existsSync(paths.appRegistryDir)
+          ? paths.appRegistryDir
+          : REGISTRY_DIR;
+    const res = await syncRegistryFromGitHub({ registryRepo, registryDir: targetDir });
+    output({ ...res, registryRepo, registryDir: targetDir }, asJson);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "pack") {
+    const dist = typeof flags.dist === "string" ? flags.dist : rest[0];
+    const out = typeof flags.out === "string" ? flags.out : rest[1];
+    if (!dist || !out) throw new Error("Usage: t3-plugins pack --dist <dir> --out <file.tar.gz>");
+    const archive = packBundle({ distDir: dist, outArchive: out });
+    output({ ok: true, archive }, asJson);
+    return;
+  }
 
   if (command === "set-t3-repo") {
     const repoPath = rest[0];
-    if (!repoPath) throw new Error("Usage: t3-frontends set-t3-repo <path>");
+    if (!repoPath) throw new Error("Usage: t3-plugins set-t3-repo <path>");
     setup.t3Repo = path.resolve(repoPath);
     saveSetup(homeDir, setup);
     output({ ok: true, t3Repo: setup.t3Repo }, asJson);
@@ -102,11 +268,16 @@ async function main() {
 
   if (command === "add") {
     const name = rest[0];
-    if (!name) throw new Error("Usage: t3-frontends add <name>");
+    if (!name) throw new Error("Usage: t3-plugins add <name>");
     if (name === BASE_LAYER_NAME) {
       throw new Error(`${BASE_LAYER_NAME} is built in and always included automatically.`);
     }
-    const reg = loadRegistryEntry(name, registryDir);
+    let reg = loadRegistryEntry(name, registryDir);
+    if (!reg && !flags.repo && !flags["no-sync"]) {
+      const syncTarget = fs.existsSync(paths.appRegistryDir) ? paths.appRegistryDir : registryDir;
+      await syncRegistryFromGitHub({ registryRepo, registryDir: syncTarget }).catch(() => null);
+      reg = loadRegistryEntry(name, syncTarget);
+    }
     const repo = typeof flags.repo === "string" ? flags.repo : reg?.repo;
     const commit = typeof flags.commit === "string" ? flags.commit : reg?.commit;
     const baseTag = typeof flags["base-tag"] === "string" ? flags["base-tag"] : reg?.baseTag;
@@ -116,7 +287,7 @@ async function main() {
         : (reg?.places ?? []);
     if (!repo || !commit || !baseTag) {
       throw new Error(
-        `Add-on "${name}" not found in registry or missing --repo / --commit / --base-tag.`,
+        `Plugin "${name}" not found in registry or missing --repo / --commit / --base-tag.`,
       );
     }
     const entry = {
@@ -128,7 +299,12 @@ async function main() {
       enabled: !flags.off,
       allowUnapproved: Boolean(flags["allow-unapproved"]),
     };
-    const safety = inspectAddOnSafety({ addOn: entry, homeDir, registryDir });
+    const safety = inspectAddOnSafety({
+      addOn: entry,
+      homeDir,
+      registryDir,
+      allowMissingCommit: Boolean(flags["skip-fetch"]),
+    });
     if (!safety.ok) {
       output(safety, asJson);
       process.exitCode = 1;
@@ -147,7 +323,7 @@ async function main() {
 
   if (command === "remove") {
     const name = rest[0];
-    if (!name) throw new Error("Usage: t3-frontends remove <name>");
+    if (!name) throw new Error("Usage: t3-plugins remove <name>");
     if (name === BASE_LAYER_NAME) {
       throw new Error(`${BASE_LAYER_NAME} is built in and cannot be removed.`);
     }
@@ -159,12 +335,12 @@ async function main() {
 
   if (command === "on" || command === "off") {
     const name = rest[0];
-    if (!name) throw new Error(`Usage: t3-frontends ${command} <name>`);
+    if (!name) throw new Error(`Usage: t3-plugins ${command} <name>`);
     if (name === BASE_LAYER_NAME) {
       throw new Error(`${BASE_LAYER_NAME} is built in and cannot be turned off.`);
     }
     const target = setup.addOns.find((item) => item.name === name);
-    if (!target) throw new Error(`Add-on "${name}" is not in setup.json`);
+    if (!target) throw new Error(`Plugin "${name}" is not in setup.json`);
     target.enabled = command === "on";
     saveSetup(homeDir, setup);
     output({ ok: true, name, enabled: target.enabled }, asJson);
@@ -172,12 +348,12 @@ async function main() {
   }
 
   if (command === "order") {
-    if (rest.length === 0) throw new Error("Usage: t3-frontends order <name1> <name2> ...");
+    if (rest.length === 0) throw new Error("Usage: t3-plugins order <name1> <name2> ...");
     const byName = new Map(setup.addOns.map((item) => [item.name, item]));
     const ordered = [];
     for (const name of rest) {
       const item = byName.get(name);
-      if (!item) throw new Error(`Add-on "${name}" is not in setup.json`);
+      if (!item) throw new Error(`Plugin "${name}" is not in setup.json`);
       ordered.push(item);
       byName.delete(name);
     }
@@ -213,7 +389,7 @@ async function main() {
     const answer = typeof flags.answer === "string" ? flags.answer : null;
     if (!kind || addonNames.length === 0 || !answer) {
       throw new Error(
-        "Usage: t3-frontends resolve --kind <same-place|code-clash|build-failure> --addons <a,b> --answer <ans>",
+        "Usage: t3-plugins resolve --kind <same-place|code-clash|build-failure> --addons <a,b> --answer <ans>",
       );
     }
     const participants = addonNames.map((name) => {
@@ -221,12 +397,11 @@ async function main() {
         return { name, commit: name.slice(3) };
       }
       const addOn = setup.addOns.find((item) => item.name === name);
-      if (!addOn) throw new Error(`Add-on "${name}" is not in setup.json`);
+      if (!addOn) throw new Error(`Plugin "${name}" is not in setup.json`);
       return { name: addOn.name, commit: addOn.commit };
     });
     let resolutionFile = null;
     if (typeof flags.patch === "string") {
-      const paths = getPaths(homeDir);
       const id = `${kind}-${Date.now()}.resolved`;
       resolutionFile = path.join(paths.resolutionsDir, id);
       fs.copyFileSync(path.resolve(flags.patch), resolutionFile);
@@ -246,34 +421,48 @@ async function main() {
   }
 
   if (command === "apply") {
-    const version = detectInstalledT3Version();
-    const targetTag =
-      typeof flags.tag === "string"
-        ? flags.tag
-        : version
-          ? `v${version}`
-          : null;
+    const targetTag = await resolveTargetTag(flags, registryRepo);
     if (!targetTag) {
       throw new Error("Could not detect installed T3 Code version. Pass --tag v<version>.");
     }
-    const t3Repo = typeof flags["t3-repo"] === "string" ? path.resolve(flags["t3-repo"]) : setup.t3Repo;
-    if (!t3Repo) {
-      throw new Error("T3 Code source repo not configured. Run `t3-frontends set-t3-repo <path>` or pass --t3-repo.");
-    }
     const baseLayer = loadBaseLayer(registryDir);
     const enabled = setup.addOns.filter((item) => item.enabled && item.name !== BASE_LAYER_NAME);
-    const result = buildCombinedFrontend({
-      homeDir,
-      t3Repo,
-      targetTag,
-      baseLayer,
-      addOns: enabled,
-      answers: setup.answers,
-      registryDir,
-      dryRun: Boolean(flags["dry-run"]),
-      typecheckCmd: typeof flags["typecheck-cmd"] === "string" ? flags["typecheck-cmd"] : undefined,
-      buildCmd: typeof flags["build-cmd"] === "string" ? flags["build-cmd"] : undefined,
-    });
+    const releasesDir = typeof flags["releases-dir"] === "string" ? flags["releases-dir"] : null;
+
+    let result = null;
+    if (!flags["dry-run"] && !flags["no-release"] && !flags["build-cmd"]) {
+      result = await tryDownloadReleaseBundle({
+        homeDir,
+        targetTag,
+        baseLayer,
+        enabledAddOns: enabled,
+        registryRepo,
+        releasesDir,
+      });
+    }
+
+    if (!result) {
+      const configuredRepo =
+        typeof flags["t3-repo"] === "string" ? path.resolve(flags["t3-repo"]) : setup.t3Repo;
+      const t3Repo = ensureLocalT3Repo({
+        homeDir,
+        targetTag,
+        configuredRepo,
+      });
+      result = buildCombinedFrontend({
+        homeDir,
+        t3Repo,
+        targetTag,
+        baseLayer,
+        addOns: enabled,
+        answers: setup.answers,
+        registryDir,
+        dryRun: Boolean(flags["dry-run"]),
+        typecheckCmd: typeof flags["typecheck-cmd"] === "string" ? flags["typecheck-cmd"] : undefined,
+        buildCmd: typeof flags["build-cmd"] === "string" ? flags["build-cmd"] : undefined,
+      });
+    }
+
     if (!result.ok) {
       output(result, asJson);
       process.exitCode = 1;
@@ -300,7 +489,7 @@ async function main() {
       if (outcome.status === "rolled-back") process.exitCode = 2;
       return;
     }
-    output({ ok: true, ...result, state, note: "Run `t3-frontends keep` within 30s or `t3-frontends undo`." }, asJson);
+    output({ ok: true, ...result, state, note: "Run `t3-plugins keep` within 30s or `t3-plugins undo`." }, asJson);
     return;
   }
 
@@ -318,7 +507,6 @@ async function main() {
   }
 
   if (command === "status") {
-    const paths = getPaths(homeDir);
     const state = loadState(homeDir);
     const installedVersion = detectInstalledT3Version();
     output(
@@ -326,6 +514,8 @@ async function main() {
         homeDir,
         currentDir: paths.currentDir,
         currentRealPath: fs.existsSync(paths.currentDir) ? fs.realpathSync(paths.currentDir) : null,
+        cliPath: setup.cliPath,
+        registryRepo,
         installedVersion,
         t3Repo: setup.t3Repo,
         addOns: setup.addOns,

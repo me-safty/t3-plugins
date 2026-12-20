@@ -40,7 +40,7 @@ function runCli(args, { homeDir, registryDir, env = {} }) {
     [CLI, ...args, "--home", homeDir, "--registry", registryDir, "--json"],
     {
       encoding: "utf8",
-      env: { ...process.env, T3_FRONTENDS_NO_HEAVY: "1", ...env },
+      env: { ...process.env, T3_PLUGINS_NO_HEAVY: "1", ...env },
     },
   );
   let json = null;
@@ -562,6 +562,118 @@ test("always includes addons-manager base layer and refuses toggling or removing
     assert.match(
       fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
       /base=yes bar=yes/,
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("localhost Keep callback rejects wrong token and keeps build on valid token", async () => {
+  const fx = makeFixture();
+  try {
+    const { swapBuild, waitForKeepOrRollback } = await import("../cli/swap.mjs");
+    const distDir = path.join(fx.root, "dist-keep");
+    writeFiles(distDir, { "index.html": "<html>kept-via-callback</html>" });
+    swapBuild({
+      homeDir: fx.homeDir,
+      buildDir: distDir,
+      buildId: "v-cb",
+      addOns: [{ name: "bar", commit: "abc" }],
+      t3Tag: "v1.0.0",
+      keepTimeoutMs: 10_000,
+    });
+
+    const waitPromise = waitForKeepOrRollback({
+      homeDir: fx.homeDir,
+      timeoutMs: 5_000,
+      pollMs: 50,
+    });
+
+    const statePath = path.join(fx.homeDir, "state.json");
+    let state = null;
+    for (let i = 0; i < 40; i += 1) {
+      state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (state.callbackUrl && state.callbackToken) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(state.callbackUrl, "callbackUrl should be written to state.json");
+
+    const bad = await fetch(state.callbackUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "keep", token: "wrong-token" }),
+    });
+    assert.equal(bad.status, 403);
+
+    const ok = await fetch(state.callbackUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "keep", token: state.callbackToken }),
+    });
+    assert.equal(ok.status, 200);
+
+    const outcome = await waitPromise;
+    assert.equal(outcome.status, "kept");
+    assert.equal(outcome.state.callbackUrl, null);
+    assert.equal(outcome.state.callbackToken, null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("init and apply fast-path install pre-built release bundles without t3Repo", () => {
+  const fx = makeFixture();
+  try {
+    const mgr = fx.makeAddOn("addons-manager", { "apps/web/src/m.ts": "export const m = 1;\n" }, [
+      "settings-addons",
+    ]);
+    const bar = fx.makeAddOn("bar", { "apps/web/src/b.ts": "export const b = 1;\n" }, ["footer"]);
+
+    const releasesDir = path.join(fx.root, "releases");
+    const starterDist = path.join(fx.root, "starter-dist");
+    const barDist = path.join(fx.root, "bar-dist");
+    writeFiles(starterDist, { "index.html": "<html>starter-release</html>" });
+    writeFiles(barDist, { "index.html": "<html>bar-release</html>" });
+
+    assert.equal(
+      runCli(["pack", "--dist", starterDist, "--out", path.join(releasesDir, "starter.tar.gz")], fx)
+        .status,
+      0,
+    );
+    assert.equal(
+      runCli(["pack", "--dist", barDist, "--out", path.join(releasesDir, "bar.tar.gz")], fx).status,
+      0,
+    );
+    writeFiles(releasesDir, {
+      "manifest.json": JSON.stringify({
+        version: 1,
+        t3Tag: "v1.0.0",
+        baseLayer: { name: "addons-manager", commit: mgr.commit },
+        bundles: {
+          starter: { asset: "starter.tar.gz", addOns: [] },
+          bar: { asset: "bar.tar.gz", addOns: [{ name: "bar", commit: bar.commit }] },
+        },
+      }),
+    });
+
+    const init = runCli(
+      ["init", "--tag", "v1.0.0", "--releases-dir", releasesDir, "--no-sync"],
+      fx,
+    );
+    assert.equal(init.status, 0, init.stdout + init.stderr);
+    assert.equal(init.json.source, "release");
+    assert.equal(
+      fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
+      "<html>starter-release</html>",
+    );
+
+    assert.equal(runCli(["add", "bar"], fx).status, 0);
+    const applied = runCli(["apply", "--tag", "v1.0.0", "--releases-dir", releasesDir], fx);
+    assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+    assert.equal(applied.json.source, "release");
+    assert.equal(
+      fs.readFileSync(path.join(fx.homeDir, "current", "index.html"), "utf8"),
+      "<html>bar-release</html>",
     );
   } finally {
     fx.cleanup();

@@ -5,6 +5,8 @@ import path from "node:path";
 export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 export const REGISTRY_DIR = path.join(REPO_ROOT, "registry");
 export const BASE_LAYER_NAME = "addons-manager";
+export const DEFAULT_REGISTRY_REPO = "me-safty/t3-plugins";
+export const DEFAULT_UPSTREAM_T3_REPO = "https://github.com/pingdotgg/t3code.git";
 
 export function loadBaseLayer(registryDir = REGISTRY_DIR) {
   const entry = loadRegistryEntry(BASE_LAYER_NAME, registryDir);
@@ -21,12 +23,16 @@ export function loadBaseLayer(registryDir = REGISTRY_DIR) {
 }
 
 export function getHomeDir(override) {
-  return override || process.env.T3_FRONTENDS_HOME || path.join(os.homedir(), ".t3-frontends");
+  return override || process.env.T3_PLUGINS_HOME || path.join(os.homedir(), ".t3-plugins");
 }
 
 export function getPaths(homeDir) {
+  const appDir = path.join(homeDir, "app");
   return {
     homeDir,
+    appDir,
+    appCliPath: path.join(appDir, "cli", "index.mjs"),
+    appRegistryDir: path.join(appDir, "registry"),
     setupFile: path.join(homeDir, "setup.json"),
     stateFile: path.join(homeDir, "state.json"),
     buildsDir: path.join(homeDir, "builds"),
@@ -34,6 +40,7 @@ export function getPaths(homeDir) {
     previousDir: path.join(homeDir, "previous"),
     resolutionsDir: path.join(homeDir, "resolutions"),
     cacheDir: path.join(homeDir, "cache"),
+    t3CacheDir: path.join(homeDir, "t3code"),
   };
 }
 
@@ -43,6 +50,24 @@ export function ensureHome(homeDir) {
     fs.mkdirSync(dir, { recursive: true });
   }
   return paths;
+}
+
+export function installSelfToAppDir(homeDir) {
+  const paths = ensureHome(homeDir);
+  const resolvedSrc = fs.realpathSync(REPO_ROOT);
+  const existingDst = fs.existsSync(paths.appDir) ? fs.realpathSync(paths.appDir) : null;
+  if (existingDst === resolvedSrc) {
+    return paths.appCliPath;
+  }
+  fs.mkdirSync(paths.appDir, { recursive: true });
+  for (const entry of ["cli", "prompts", "registry", "package.json"]) {
+    const src = path.join(REPO_ROOT, entry);
+    const dst = path.join(paths.appDir, entry);
+    if (!fs.existsSync(src)) continue;
+    fs.rmSync(dst, { recursive: true, force: true });
+    fs.cpSync(src, dst, { recursive: true });
+  }
+  return paths.appCliPath;
 }
 
 export function loadJson(filePath, fallback) {
@@ -60,17 +85,22 @@ export function saveJson(filePath, value) {
 export function loadSetup(homeDir) {
   const paths = getPaths(homeDir);
   const raw = loadJson(paths.setupFile, null);
+  const defaultRegistryRepo = process.env.T3_PLUGINS_REGISTRY_REPO || DEFAULT_REGISTRY_REPO;
   if (!raw) {
     return {
       version: 1,
-      t3Repo: process.env.T3_FRONTENDS_T3_REPO ?? null,
+      t3Repo: process.env.T3_PLUGINS_T3_REPO ?? null,
+      cliPath: fs.existsSync(paths.appCliPath) ? paths.appCliPath : null,
+      registryRepo: defaultRegistryRepo,
       addOns: [],
       answers: [],
     };
   }
   return {
     version: raw.version ?? 1,
-    t3Repo: raw.t3Repo ?? process.env.T3_FRONTENDS_T3_REPO ?? null,
+    t3Repo: raw.t3Repo ?? process.env.T3_PLUGINS_T3_REPO ?? null,
+    cliPath: raw.cliPath ?? (fs.existsSync(paths.appCliPath) ? paths.appCliPath : null),
+    registryRepo: raw.registryRepo ?? defaultRegistryRepo,
     addOns: Array.isArray(raw.addOns) ? raw.addOns : [],
     answers: Array.isArray(raw.answers) ? raw.answers : [],
   };
@@ -101,8 +131,25 @@ export function saveState(homeDir, state) {
 
 export function loadRegistryEntry(name, registryDir = REGISTRY_DIR) {
   const filePath = path.join(registryDir, `${name}.json`);
-  if (!fs.existsSync(filePath)) return null;
-  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (fs.existsSync(filePath)) {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  }
+  const indexPath = path.join(registryDir, "index.json");
+  if (fs.existsSync(indexPath)) {
+    const index = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+    const match = Array.isArray(index?.plugins)
+      ? index.plugins.find((item) => item?.name === name)
+      : null;
+    if (match) return match;
+  }
+  return null;
+}
+
+export function loadRegistryIndex(registryDir = REGISTRY_DIR) {
+  const indexPath = path.join(registryDir, "index.json");
+  const index = loadJson(indexPath, null);
+  if (Array.isArray(index?.plugins)) return index.plugins;
+  return [];
 }
 
 export function loadWithdrawn(registryDir = REGISTRY_DIR) {

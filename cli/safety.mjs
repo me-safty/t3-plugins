@@ -34,13 +34,13 @@ export function checkWithdrawn(addOnName, withdrawnEntries) {
     return {
       name: addOnName,
       reason: "withdrawn from the registry",
-      recommendation: `Turn off ${addOnName}: t3-frontends off ${addOnName}`,
+      recommendation: `Turn off ${addOnName}: t3-plugins off ${addOnName}`,
     };
   }
   return {
     name: addOnName,
     reason: match.reason ?? "withdrawn from the registry",
-    recommendation: match.recommendation ?? `Turn off ${addOnName}: t3-frontends off ${addOnName}`,
+    recommendation: match.recommendation ?? `Turn off ${addOnName}: t3-plugins off ${addOnName}`,
   };
 }
 

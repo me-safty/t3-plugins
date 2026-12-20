@@ -5,7 +5,19 @@ import path from "node:path";
 
 import { revParse, runGit } from "./git.mjs";
 import { applyAddOnsToWorktree } from "./merge.mjs";
-import { getPaths } from "./setup.mjs";
+import { DEFAULT_UPSTREAM_T3_REPO, getPaths } from "./setup.mjs";
+
+function readPackageVersion(pkgPath) {
+  if (!fs.existsSync(pkgPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    return typeof parsed?.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 export function detectInstalledT3Version() {
   if (process.platform === "darwin") {
@@ -19,8 +31,87 @@ export function detectInstalledT3Version() {
       });
       if (res.status === 0 && res.stdout.trim()) return res.stdout.trim();
     }
+  } else if (process.platform === "linux") {
+    for (const pkg of [
+      "/opt/T3 Code (Nightly)/resources/app/package.json",
+      "/opt/T3 Code/resources/app/package.json",
+      "/opt/t3-code/resources/app/package.json",
+      path.join(os.homedir(), ".local/share/t3-code/resources/app/package.json"),
+    ]) {
+      const version = readPackageVersion(pkg);
+      if (version) return version;
+    }
+    for (const pkgName of ["t3-code-nightly", "t3-code"]) {
+      const res = spawnSync("dpkg-query", ["-W", "-f=${Version}", pkgName], {
+        encoding: "utf8",
+      });
+      if (res.status === 0 && res.stdout.trim()) return res.stdout.trim();
+    }
+  } else if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) {
+      for (const dir of ["T3 Code (Nightly)", "T3 Code", "t3-code"]) {
+        const version = readPackageVersion(
+          path.join(localAppData, "Programs", dir, "resources", "app", "package.json"),
+        );
+        if (version) return version;
+      }
+    }
   }
   return null;
+}
+
+export function ensureLocalT3Repo({
+  homeDir,
+  targetTag,
+  configuredRepo = null,
+  upstreamUrl = DEFAULT_UPSTREAM_T3_REPO,
+}) {
+  if (configuredRepo && fs.existsSync(configuredRepo)) {
+    if (!revParse(configuredRepo, `refs/tags/${targetTag}`) && !revParse(configuredRepo, targetTag)) {
+      const remotes = runGit(["remote"], { cwd: configuredRepo, allowFail: true }).stdout
+        .split(/\r?\n/)
+        .map((r) => r.trim())
+        .filter(Boolean);
+      const remote = remotes.includes("upstream") ? "upstream" : remotes[0];
+      if (remote) {
+        runGit(["fetch", "--depth=1", remote, "tag", targetTag], {
+          cwd: configuredRepo,
+          allowFail: true,
+        });
+      }
+    }
+    return configuredRepo;
+  }
+
+  const paths = getPaths(homeDir);
+  const cacheRepo = paths.t3CacheDir;
+  if (!fs.existsSync(path.join(cacheRepo, ".git"))) {
+    fs.mkdirSync(path.dirname(cacheRepo), { recursive: true });
+    runGit([
+      "clone",
+      "--filter=blob:none",
+      "--depth=1",
+      "--branch",
+      targetTag,
+      upstreamUrl,
+      cacheRepo,
+    ]);
+  } else if (!revParse(cacheRepo, `refs/tags/${targetTag}`) && !revParse(cacheRepo, targetTag)) {
+    runGit(["fetch", "--depth=1", "origin", "tag", targetTag], { cwd: cacheRepo });
+    runGit(["checkout", "--force", targetTag], { cwd: cacheRepo });
+  }
+
+  if (!fs.existsSync(path.join(cacheRepo, "apps", "web", "node_modules"))) {
+    const install = runShellStep({
+      cmd: "pnpm install --filter @t3tools/web... --frozen-lockfile",
+      cwd: cacheRepo,
+    });
+    if (!install.ok) {
+      throw new Error(`Failed to install @t3tools/web dependencies in ${cacheRepo}:\n${install.output}`);
+    }
+  }
+  return cacheRepo;
 }
 
 function linkNodeModules(sourceRepo, worktreeDir) {
@@ -70,7 +161,7 @@ function runShellStep({ cmd, cwd, env, timeoutMs = 10 * 60 * 1000 }) {
 }
 
 function createTempWorktree(t3Repo, targetTag) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3f-wt-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3p-wt-"));
   const worktreeDir = path.join(dir, "src");
   const tagRef = revParse(t3Repo, `refs/tags/${targetTag}`) ?? revParse(t3Repo, targetTag);
   if (!tagRef) {
@@ -88,7 +179,8 @@ function removeTempWorktree(t3Repo, wrapperDir, worktreeDir) {
 
 function runBuildPipeline({ worktreeDir, t3Repo, outDir, typecheckCmd, buildCmd }) {
   const heavy = path.join(os.homedir(), ".agents", "bin", "heavy");
-  const useHeavy = fs.existsSync(heavy) && !process.env.T3_FRONTENDS_NO_HEAVY;
+  const skipHeavy = Boolean(process.env.T3_PLUGINS_NO_HEAVY || process.env.T3_FRONTENDS_NO_HEAVY);
+  const useHeavy = fs.existsSync(heavy) && !skipHeavy;
   const wrap = (cmd) => (useHeavy ? `"${heavy}" -- ${cmd}` : cmd);
 
   if (!buildCmd) {
@@ -99,6 +191,7 @@ function runBuildPipeline({ worktreeDir, t3Repo, outDir, typecheckCmd, buildCmd 
   linkNodeModules(t3Repo, worktreeDir);
 
   const webDir = path.join(worktreeDir, "apps", "web");
+  const stepEnv = { T3P_OUT_DIR: outDir, T3F_OUT_DIR: outDir };
 
   if (typecheckCmd !== "skip") {
     const tc =
@@ -107,7 +200,7 @@ function runBuildPipeline({ worktreeDir, t3Repo, outDir, typecheckCmd, buildCmd 
     const tcRes = runShellStep({
       cmd: tc,
       cwd: typecheckCmd ? worktreeDir : webDir,
-      env: { T3F_OUT_DIR: outDir },
+      env: stepEnv,
     });
     if (!tcRes.ok) {
       return { ok: false, phase: "typecheck", output: tcRes.output };
@@ -121,7 +214,7 @@ function runBuildPipeline({ worktreeDir, t3Repo, outDir, typecheckCmd, buildCmd 
   const buildRes = runShellStep({
     cmd: build,
     cwd: buildCmd ? worktreeDir : webDir,
-    env: { T3F_OUT_DIR: outDir },
+    env: stepEnv,
   });
   if (!buildRes.ok) {
     return { ok: false, phase: "build", output: buildRes.output };
@@ -182,6 +275,7 @@ export function buildCombinedFrontend({
       }
       return {
         ok: true,
+        source: "local-build",
         buildId,
         outDir: attemptOutDir,
         warnings: merge.warnings,
@@ -198,7 +292,6 @@ export function buildCombinedFrontend({
   const primary = attempt(addOns);
   if (primary.ok || primary.stage !== "build") return primary;
 
-  // Build failed: isolate culprit by rebuilding without each add-on in turn.
   const isolation = [];
   let culprit = null;
   if (addOns.length === 1) {
